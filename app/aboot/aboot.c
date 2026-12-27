@@ -370,6 +370,12 @@ char max_download_size[MAX_RSP_SIZE];
 char charger_screen_enabled[MAX_RSP_SIZE];
 char sn_buf[MAX_RSP_SIZE];
 char display_panel_buf[MAX_PANEL_BUF_SIZE];
+/* splash_frame_index selects which frame of the splash partition to display:
+ *   0 = normal boot
+ *   1 = off-mode charging
+ *   2 = critical low battery
+ */
+static uint32_t splash_frame_index;
 char panel_display_mode[MAX_RSP_SIZE];
 char soc_version_str[MAX_RSP_SIZE];
 char block_size_string[MAX_RSP_SIZE];
@@ -4991,7 +4997,9 @@ int splash_screen_check_header(logo_img_header *header)
 		return -1;
 	if (header->width == 0 || header->height == 0)
 		return -1;
-	if (((header->blocks == 0) || (header->blocks > UINT_MAX/512))) {
+	/* Only validate blocks for compressed data (type=1).
+	 * For raw data (type=0), blocks may be 0 and is not applicable. */
+	if ((header->type == 1) && ((header->blocks == 0) || (header->blocks > UINT_MAX/512))) {
 		return -1;
 	}
 	return 0;
@@ -5061,7 +5069,9 @@ int splash_screen_flash(void)
 		uint32_t splash_size = ((((header->width * header->height *
 					fb_display->bpp/8) + 511) >> 9) << 9);
 
-		if ((header->height * header->width * (fb_display->bpp/8)) > (header->blocks * 512)) {
+		/* Only check image size against blocks for compressed data (type=1).
+		 * For raw data (type=0), blocks may be 0 and the check is not applicable. */
+		if (header->type && ((header->height * header->width * (fb_display->bpp/8)) > (header->blocks * 512))) {
 			dprintf(CRITICAL, "ERROR: Splash image size invalid\n");
 			return -1;
 		}
@@ -5087,9 +5097,11 @@ int splash_screen_mmc(void)
 {
 	int index = INVALID_PTN;
 	unsigned long long ptn = 0;
+	unsigned long long frame_offset;
 	struct fbcon_config *fb_display = NULL;
 	struct logo_img_header *header;
 	uint32_t blocksize, realsize, readsize;
+	uint32_t i;
 	uint8_t *base;
 
 	index = partition_get_index("splash");
@@ -5121,7 +5133,27 @@ int splash_screen_mmc(void)
 
 	base = (uint8_t *) fb_display->base;
 
-	if (mmc_read(ptn + PLL_CODES_OFFSET, (uint32_t *)(base + LOGO_IMG_OFFSET), blocksize)) {
+	/* Compute the offset of the selected splash frame by walking
+	 * through the headers of preceding frames. Each frame consists of
+	 * a LOGO_IMG_HEADER_SIZE header followed by header->blocks * 512
+	 * bytes of image data (rounded up to blocksize).
+	 */
+	frame_offset = ptn;
+	for (i = 0; i < splash_frame_index; i++) {
+		struct logo_img_header tmp_hdr;
+		if (mmc_read(frame_offset, (uint32_t *)(&tmp_hdr), blocksize)) {
+			dprintf(CRITICAL, "ERROR: Cannot read splash frame %u header\n", i);
+			return -1;
+		}
+		if (splash_screen_check_header(&tmp_hdr)) {
+			dprintf(CRITICAL, "ERROR: Splash frame %u header invalid\n", i);
+			return -1;
+		}
+		frame_offset += LOGO_IMG_HEADER_SIZE +
+				ROUNDUP(tmp_hdr.blocks * 512, blocksize);
+	}
+
+	if (mmc_read(frame_offset, (uint32_t *)(base + LOGO_IMG_OFFSET), blocksize)) {
 		dprintf(CRITICAL, "ERROR: Cannot read splash image header\n");
 		return -1;
 	}
@@ -5157,7 +5189,7 @@ int splash_screen_mmc(void)
 				return -1;
 			}
 
-			if (mmc_read(ptn + PLL_CODES_OFFSET + blocksize, (uint32_t *)(base + blocksize), readsize)) {
+			if (mmc_read(frame_offset + blocksize, (uint32_t *)(base + blocksize), readsize)) {
 				dprintf(CRITICAL, "ERROR: Cannot read splash image from partition\n");
 				return -1;
 			}
@@ -5172,19 +5204,21 @@ int splash_screen_mmc(void)
 
 			realsize =  header->width * header->height * fb_display->bpp / 8;
 			readsize =  ROUNDUP((realsize + LOGO_IMG_HEADER_SIZE), blocksize) - blocksize;
-			if (realsize > (header->blocks * 512)) {
+			/* Only check logo size against blocks for compressed data.
+			 * For raw data (type=0), blocks may be 0 and the check is not applicable. */
+			if (header->type && (realsize > (header->blocks * 512))) {
 				dprintf(CRITICAL, "Logo Size error\n");
 				return -1;
 			}
 
 			if (blocksize == LOGO_IMG_HEADER_SIZE) { /* read the content directly */
-				if (mmc_read((ptn + PLL_CODES_OFFSET + LOGO_IMG_HEADER_SIZE), (uint32_t *)base, readsize)) {
+				if (mmc_read((frame_offset + LOGO_IMG_HEADER_SIZE), (uint32_t *)base, readsize)) {
 					fbcon_clear();
 					dprintf(CRITICAL, "ERROR: Cannot read splash image from partition\n");
 					return -1;
 				}
 			} else {
-				if (mmc_read(ptn + PLL_CODES_OFFSET + blocksize ,
+				if (mmc_read(frame_offset + blocksize ,
 						(uint32_t *)(base + LOGO_IMG_OFFSET + blocksize), readsize)) {
 					dprintf(CRITICAL, "ERROR: Cannot read splash image from partition\n");
 					return -1;
@@ -5538,6 +5572,29 @@ void aboot_init(const struct app_descriptor *app)
 
 #if WITH_LK2ND
 	lk2nd_init();
+#endif
+
+	/* Select splash frame based on boot reason:
+	 *   0 = normal boot
+	 *   1 = off-mode charging (charger connected during boot)
+	 *   2 = critical low battery (voltage below BATTERY_MIN_VOLTAGE)
+	 */
+#if DISPLAY_SPLASH_SCREEN
+	if (boot_reason_alarm) {
+		/* Alarm boot - treat as normal boot */
+		splash_frame_index = 0;
+	} else if ((target_build_variant_user() || device.charger_screen_enabled)
+		   && target_pause_for_battery_charge() && !boot_into_recovery) {
+		/* Charger mode - display off-mode charging splash frame */
+		splash_frame_index = 1;
+	} else if (!target_battery_soc_ok()) {
+		/* Critical low battery - display critical low battery splash frame */
+		splash_frame_index = 2;
+	} else {
+		/* Normal boot - display first splash frame */
+		splash_frame_index = 0;
+	}
+	dprintf(INFO, "splash_frame_index=%u\n", splash_frame_index);
 #endif
 
 	/* Display splash screen if enabled */
